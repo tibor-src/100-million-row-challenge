@@ -47,9 +47,11 @@ final class Parser
             $workerCount = self::resolveWorkerCount($fileSize === false ? 0 : $fileSize);
             self::profileLog($profile, 'resolve_workers_ms', self::elapsedMs($started));
 
+            $denseBuffer = null;
+
             if ($workerCount > 1) {
                 $started = hrtime(true);
-                [$paths, $counts] = self::aggregateMultiProcess(
+                [$paths, $counts, $denseBuffer] = self::aggregateMultiProcess(
                     $inputPath,
                     $yearOffsets,
                     $dateIdsShort,
@@ -68,7 +70,13 @@ final class Parser
             }
 
             $started = hrtime(true);
-            self::writeJson($outputPath, $paths, $counts, $dateStrings, $needsDateSort);
+
+            if ($denseBuffer !== null) {
+                self::writeJsonFromDenseBuffer($outputPath, $paths, $denseBuffer, $dateStrings, count($dateStrings));
+            } else {
+                self::writeJson($outputPath, $paths, $counts, $dateStrings, $needsDateSort);
+            }
+
             self::profileLog($profile, 'write_json_ms', self::elapsedMs($started));
         } catch (FastPathUnsupported) {
             self::profileLog($profile, 'fast_path_fallback', 1.0);
@@ -166,7 +174,7 @@ final class Parser
     }
 
     /**
-     * @return array{0: list<string>, 1: array<int, array<int, int>>}
+     * @return array{0: list<string>, 1: array<int, array<int, int>>, 2: string|null}
      */
     private static function aggregateMultiProcess(
         string $inputPath,
@@ -204,7 +212,9 @@ final class Parser
             );
 
         if (count($chunkRanges) <= 1 || $actualWorkers <= 1) {
-            return self::aggregateSingleProcess($inputPath, $yearOffsets);
+            [$paths, $counts] = self::aggregateSingleProcess($inputPath, $yearOffsets);
+
+            return [$paths, $counts, null];
         }
 
         $sockets = [];
@@ -299,12 +309,10 @@ final class Parser
         self::profileLog($profile, 'multi_merge_buffers_ms', self::elapsedMs($started));
 
         if ($mergeMode === 'sodium') {
-            $started = hrtime(true);
-            $counts = self::decodeDenseBuffer($mergedBuffer, count($paths), $dateCount);
-            self::profileLog($profile, 'multi_decode_dense_ms', self::elapsedMs($started));
+            return [$paths, [], $mergedBuffer];
         }
 
-        return [$paths, $counts];
+        return [$paths, $counts, null];
     }
 
     /**
@@ -918,26 +926,65 @@ final class Parser
     }
 
     /**
-     * @return array<int, array<int, int>>
+     * Streams the final JSON straight from the merged dense counter buffer,
+     * skipping the intermediate nested-array reconstruction. The buffer is
+     * path-major with date indexes already in ascending order, so no per-path
+     * decode or sort is required.
+     *
+     * @param list<string> $paths
+     * @param list<string> $dateStrings
      */
-    private static function decodeDenseBuffer(string $buffer, int $pathCount, int $dateCount): array
-    {
-        $counts = array_fill(0, $pathCount, []);
+    private static function writeJsonFromDenseBuffer(
+        string $outputPath,
+        array $paths,
+        string $buffer,
+        array $dateStrings,
+        int $dateCount,
+    ): void {
+        $handle = fopen($outputPath, 'wb');
+
+        if ($handle === false) {
+            throw new RuntimeException("Unable to open output file: {$outputPath}");
+        }
+
+        stream_set_write_buffer($handle, 1_048_576);
+        $output = '{';
+        $firstPath = true;
         $byteOffset = 0;
 
-        foreach ($counts as &$pathCounts) {
+        foreach ($paths as $path) {
+            $dates = '';
+            $firstDate = true;
+
             for ($dateIndex = 0; $dateIndex < $dateCount; $dateIndex++, $byteOffset += self::MERGED_COUNTER_BYTES) {
                 $value = ord($buffer[$byteOffset]) | (ord($buffer[$byteOffset + 1]) << 8);
 
-                if ($value !== 0) {
-                    $pathCounts[$dateIndex] = $value;
+                if ($value === 0) {
+                    continue;
                 }
+
+                $dates .= $firstDate ? "\n" : ",\n";
+                $dates .= '        "' . $dateStrings[$dateIndex] . '": ' . $value;
+                $firstDate = false;
+            }
+
+            if ($firstDate) {
+                continue;
+            }
+
+            $output .= $firstPath ? "\n" : ",\n";
+            $output .= '    ' . self::encodePath($path) . ': {' . $dates . "\n    }";
+            $firstPath = false;
+
+            if (strlen($output) >= 2_097_152) {
+                fwrite($handle, $output);
+                $output = '';
             }
         }
 
-        unset($pathCounts);
-
-        return $counts;
+        $output .= $firstPath ? '}' : "\n}";
+        fwrite($handle, $output);
+        fclose($handle);
     }
 
     /**
